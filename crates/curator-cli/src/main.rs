@@ -2,6 +2,10 @@
 //!
 //! 安全模型：`scan` 只读；`clean` 默认 dry-run，必须显式 `--apply` 才会移动文件，
 //! 且移动一律进隔离区，可用 `restore` 按原路径还原。
+//!
+//! 唯一的例外是 `clean --apply --purge`：它直接物理删除、不可还原。
+//! 这一条只服务"agent 已卸载，只剩残留"的场景，因此确认词从 `yes` 换成 `delete`，
+//! 避免手顺把"移走"和"删掉"混成同一个动作。
 
 use std::fs;
 use std::io::{self, Write};
@@ -16,6 +20,7 @@ use curator_core::backup;
 use curator_core::model::DataClass;
 use curator_core::plan::{self, PlanOptions};
 use curator_core::procs;
+use curator_core::purge;
 use curator_core::quarantine::{Quarantine, DEFAULT_BIN_DIR};
 use curator_core::report::{self, ReportInput};
 use curator_core::rules::{RuleLibrary, RuleSource};
@@ -38,6 +43,7 @@ const ENV_BACKUP_DIR: &str = "CURATOR_BACKUP_DIR";
   curator                 体检 + 建议（只读）\n\
   curator clean           清理计划（默认不动文件）\n\
   curator clean --apply   执行，移入隔离区\n\
+  curator clean --apply --purge  agent 已卸载时直接物理删除（不可还原）\n\
   curator restore --last  撤销上一次清理\n\
   curator backup          备份资产\n\
   curator doctor          环境自检"
@@ -160,6 +166,10 @@ struct CleanArgs {
     /// 真正执行（不加此参数只出计划）
     #[arg(long)]
     apply: bool,
+    /// 直接物理删除，不进隔离区、不可还原。
+    /// 只用于 agent 已卸载、目录只剩残留的场景；与 --apply 一起才有意义
+    #[arg(long)]
+    purge: bool,
     /// 跳过交互确认
     #[arg(long)]
     yes: bool,
@@ -530,14 +540,50 @@ fn run_clean(args: CleanArgs) -> Result<()> {
 
     print!("{}", report::render_plan(&plan));
 
+    // 计划为空时补一句"这些文件是什么"。少了这段，用户会以为扫描没生效。
+    if plan.is_empty() {
+        let breakdown = outcome.agg.class_breakdown(&args.agent_filter);
+        print!("{}", report::render_scope(&breakdown));
+    }
+
     if let Some(path) = &args.plan_out {
         write_file(path, &serde_json::to_string_pretty(&plan)?)?;
     }
 
     if !args.apply {
+        if args.purge {
+            eprintln!("\n[提示] 加了 --purge 但没加 --apply，未删除任何文件。");
+        }
         return Ok(());
     }
     if plan.is_empty() {
+        return Ok(());
+    }
+
+    let bin_dir = resolve_bin_dir(args.bin.clone());
+    let roots: Vec<PathBuf> = outcome.roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+
+    // 直接删除：不进隔离区，删完没有回头路，所以确认词也从 yes 换成 delete
+    if args.purge {
+        eprintln!();
+        eprintln!("[危险] --purge：以上条目会被直接物理删除，不进隔离区，无法还原。");
+        eprintln!("        只应在对应的 agent 已经卸载、目录只剩残留时使用。");
+        if !args.yes {
+            let ok = confirm_word(
+                &format!(
+                    "\n确认永久删除 {} 项 / {}？输入 delete 继续: ",
+                    thousands(plan.items.len() as u64),
+                    human_bytes(plan.total_bytes())
+                ),
+                "delete",
+            )?;
+            if !ok {
+                println!("已取消，未做任何改动。");
+                return Ok(());
+            }
+        }
+        let report = purge::delete(&plan, &bin_dir, &roots)?;
+        print!("\n{}", report::render_purge(&report));
         return Ok(());
     }
 
@@ -553,7 +599,6 @@ fn run_clean(args: CleanArgs) -> Result<()> {
         }
     }
 
-    let bin_dir = resolve_bin_dir(args.bin.clone());
     let quarantine = Quarantine::new(bin_dir.clone());
     eprintln!("隔离区: {}", bin_dir.display());
 
@@ -1039,6 +1084,28 @@ fn confirm(prompt: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(line.trim().eq_ignore_ascii_case("yes"))
+}
+
+/// 需要打字确认的高危操作。要求用户手打指定词（而不是 yes），
+/// 让"移入隔离区"和"永久删除"在肌肉记忆层面就不是同一个动作。
+fn confirm_word(prompt: &str, word: &str) -> Result<bool> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        bail!(
+            "当前不是交互终端，无法确认。
+确认要真的删除请加 --yes（此操作不可还原）；只想看看计划则不要加 --apply。"
+        );
+    }
+
+    eprint!("{}", prompt);
+    io::stderr().flush().ok();
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line)?;
+    if read == 0 {
+        eprintln!();
+        return Ok(false);
+    }
+    Ok(line.trim().eq_ignore_ascii_case(word))
 }
 
 fn resolve_bin_dir(arg: Option<PathBuf>) -> PathBuf {

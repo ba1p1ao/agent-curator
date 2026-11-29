@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ErrorPanel from "../components/ErrorPanel.vue";
+import { confirm as askConfirm } from "@tauri-apps/plugin-dialog";
 import { computed, onMounted, ref, watch } from "vue";
 import {
   api,
@@ -11,6 +12,7 @@ import {
   thousands,
   type AgentListItem,
   type ApplyResult,
+  type ClassBucket,
   type CleanOptions,
   type Plan,
   type PlanItem,
@@ -21,6 +23,8 @@ const emit = defineEmits<{ (e: "navigate", tab: string): void }>();
 const includeReview = ref(true);
 const includeRunning = ref(false);
 const minSizeMb = ref(0);
+/// false = 移入隔离区（可还原）；true = 直接删除（不可还原）
+const permanent = ref(false);
 
 const agents = ref<AgentListItem[]>([]);
 const uncovered = ref<string[]>([]);
@@ -31,6 +35,8 @@ const applying = ref(false);
 const err = ref("");
 const plan = ref<Plan | null>(null);
 const planId = ref("");
+/// 本次范围的分类分布：计划为空时唯一能解释"为什么没东西可清"的依据
+const scope = ref<ClassBucket[]>([]);
 const selected = ref<Set<number>>(new Set());
 const expanded = ref<string | null>(null);
 const confirmed = ref(false);
@@ -51,6 +57,8 @@ type Group = {
   risk: string;
   items: PlanItem[];
   bytes: number;
+  /// 组里最新一条的修改时间（Unix 秒），没有就是 null
+  latest: number | null;
 };
 
 /// 按规则分组。几千条明细平铺既卡又难选，分组后默认只渲染分组行。
@@ -61,11 +69,14 @@ const groups = computed<Group[]>(() => {
     const key = item.rule_id ?? "(无规则)";
     let group = map.get(key);
     if (!group) {
-      group = { key, cls: item.class, risk: item.risk, items: [], bytes: 0 };
+      group = { key, cls: item.class, risk: item.risk, items: [], bytes: 0, latest: null };
       map.set(key, group);
     }
     group.items.push(item);
     group.bytes += item.bytes;
+    if (item.mtime && (!group.latest || item.mtime > group.latest)) {
+      group.latest = item.mtime;
+    }
   }
   return [...map.values()].sort((a, b) => b.bytes - a.bytes);
 });
@@ -73,6 +84,14 @@ const groups = computed<Group[]>(() => {
 const planBytes = computed(() =>
   plan.value ? plan.value.items.reduce((a, b) => a + b.bytes, 0) : 0
 );
+
+const scopeFiles = computed(() => scope.value.reduce((a, b) => a + b.files, 0));
+const scopeBytes = computed(() => scope.value.reduce((a, b) => a + b.bytes, 0));
+/// 本次范围里"本来就能清"的那几类（空 = 一条都不该有）
+const scopeActionable = computed(() =>
+  scope.value.filter((s) => s.class === "ephemeral" || s.class === "product" || s.class === "workspace")
+);
+const scopeUnknown = computed(() => scope.value.filter((s) => s.class === "unknown"));
 
 const selectedCount = computed(() => selected.value.size);
 
@@ -84,6 +103,27 @@ const selectedBytes = computed(() => {
   }
   return sum;
 });
+
+/// 距今多久没动过。判断"这个 agent 还活着吗"，这个信号比探测命令行可靠得多：
+/// 桌面端本来就没有 CLI，而程序一卸，目录就停在卸载那天。
+function fmtAge(secs: number | null): string {
+  if (!secs) return "-";
+  const days = Math.floor((Date.now() / 1000 - secs) / 86400);
+  if (days <= 0) return "今天";
+  if (days < 30) return `${days} 天前`;
+  if (days < 365) return `${Math.floor(days / 30)} 个月前`;
+  return `${Math.floor(days / 365)} 年前`;
+}
+
+function exactDate(secs: number | null): string {
+  return secs ? new Date(secs * 1000).toLocaleString("zh-CN") : "";
+}
+
+/// 一年没写入过：基本可以当作"这个 agent 不再用了"
+function isStale(secs: number | null): boolean {
+  if (!secs) return false;
+  return Date.now() / 1000 - secs > 365 * 86400;
+}
 
 function groupState(group: Group): "all" | "none" | "part" {
   let hit = 0;
@@ -149,6 +189,11 @@ async function loadAgents() {
 
 onMounted(loadAgents);
 
+// 切换处置方式时必须重新勾确认：否则"给隔离区打的勾"会顺带同意"永久删除"
+watch(permanent, () => {
+  confirmed.value = false;
+});
+
 // 筛选条件一变，旧计划连同勾选一起作废：下标只对同一份计划有效
 watch(
   [includeReview, includeRunning, minSizeMb, selectedAgents],
@@ -158,6 +203,7 @@ watch(
       planId.value = "";
       selected.value = new Set();
       confirmed.value = false;
+      scope.value = [];
     }
   },
   { deep: true }
@@ -172,12 +218,14 @@ async function makePlan() {
     const resp = await api.plan(options.value);
     plan.value = resp.plan;
     planId.value = resp.planId;
+    scope.value = resp.scope ?? [];
     // 默认只勾「可直接清」的条目，需人工确认的留给用户自己决定
     selected.value = new Set(
       resp.plan.items.filter((i) => i.action !== "review").map((i) => i.index)
     );
   } catch (e) {
     err.value = errorText(e);
+    scope.value = [];
   } finally {
     planning.value = false;
   }
@@ -185,14 +233,30 @@ async function makePlan() {
 
 async function applyPlan() {
   if (!plan.value || selectedCount.value === 0) return;
+
+  // 直接删除没有回头路，多一道系统级确认。隔离区模式不需要——
+  // 那边本来就能还原，多问一次只会让人对弹窗麻木。
+  if (permanent.value) {
+    const ok = await askConfirm(
+      `将永久删除 ${thousands(selectedCount.value)} 项 / ${humanBytes(
+        selectedBytes.value
+      )}，删除后无法还原。\n\n只在对应的 agent 已经卸载、目录只剩残留时继续。`,
+      { title: "确认永久删除", kind: "warning", okLabel: "永久删除", cancelLabel: "取消" }
+    );
+    if (!ok) return;
+  }
+
   applying.value = true;
   err.value = "";
   try {
-    result.value = await api.apply(planId.value, [...selected.value]);
+    result.value = await api.apply(planId.value, [...selected.value], permanent.value);
     plan.value = null;
     planId.value = "";
     selected.value = new Set();
     confirmed.value = false;
+    scope.value = [];
+    // 删完自动退回安全模式：不给"再顺手删一批"留机会
+    if (permanent.value) permanent.value = false;
   } catch (e) {
     err.value = errorText(e);
   } finally {
@@ -205,6 +269,7 @@ function discardPlan() {
   planId.value = "";
   selected.value = new Set();
   confirmed.value = false;
+  scope.value = [];
 }
 </script>
 
@@ -213,7 +278,8 @@ function discardPlan() {
     <div class="page-head">
       <h2 class="page-title">清理</h2>
       <p class="page-desc">
-        先生成计划，再逐条挑选。执行时只动你勾选的部分，全部移入隔离区，可随时还原。
+        先生成计划，再逐条挑选。执行时只动你勾选的部分：默认移入隔离区、可随时还原；
+        agent 已经卸载的残留可以直接删掉，立即释放空间。
       </p>
     </div>
 
@@ -290,7 +356,55 @@ function discardPlan() {
         </div>
       </div>
 
-      <div v-if="!plan.items.length" class="empty">没有可清理的条目。</div>
+      <div v-if="!plan.items.length" class="empty-block">
+        <p class="empty-title">没有可清理的条目</p>
+
+        <template v-if="scope.length">
+          <p class="faint" style="margin: 0 0 10px">
+            本次范围内一共 {{ thousands(scopeFiles) }} 个文件 /
+            {{ humanBytes(scopeBytes) }}，按性质是这样分布的：
+          </p>
+          <table class="table" style="max-width: 560px; margin: 0 auto">
+            <thead>
+              <tr>
+                <th>这些文件是什么</th>
+                <th class="num">文件数</th>
+                <th class="num">体积</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in scope" :key="s.class">
+                <td>
+                  <span class="tag" :class="s.class">{{ s.label }}</span>
+                </td>
+                <td class="num">{{ thousands(s.files) }}</td>
+                <td class="num">{{ humanBytes(s.bytes) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="faint" style="margin: 10px 0 0; line-height: 1.7">
+            <template v-if="!scopeActionable.length">
+              能清的是缓存、日志、可重建产物，而上面这些要么是程序本体 / 登录凭证（受保护），
+              要么本来就是空目录 —— 所以一条都没有，<strong>不是扫描失败</strong>。
+            </template>
+            <template v-else>
+              这里面确实有可清理 / 待确认的文件，但都被过滤掉了：看一下下方「已跳过」的原因，
+              或者把「忽略小于」的阈值调回 0 再生成一次。
+            </template>
+            <template v-if="scopeUnknown.length">
+              另有
+              {{
+                humanBytes(scopeUnknown.reduce((a, b) => a + b.bytes, 0))
+              }}
+              没有规则命中（默认保留）；想让它可判断，用
+              <code>curator scan --dump-unmatched</code> 导出清单后补 rules/*.yaml。
+            </template>
+          </p>
+        </template>
+        <p v-else class="faint" style="margin: 0">
+          这个范围里没有任何文件。
+        </p>
+      </div>
 
       <table v-else class="table">
         <thead>
@@ -299,6 +413,7 @@ function discardPlan() {
             <th>规则</th>
             <th>类别</th>
             <th>风险</th>
+            <th class="num">最后写入</th>
             <th class="num">项数</th>
             <th class="num">体积</th>
           </tr>
@@ -325,13 +440,16 @@ function discardPlan() {
                 <span class="tag" :class="group.cls">{{ classLabel(group.cls) }}</span>
               </td>
               <td class="muted">{{ riskLabel(group.risk) }}</td>
+              <td class="num muted" :title="exactDate(group.latest)">
+                <span :class="{ stale: isStale(group.latest) }">{{ fmtAge(group.latest) }}</span>
+              </td>
               <td class="num">{{ thousands(group.items.length) }}</td>
               <td class="num">{{ humanBytes(group.bytes) }}</td>
             </tr>
 
             <tr v-if="expanded === group.key">
               <td></td>
-              <td colspan="5" style="padding: 0">
+              <td colspan="6" style="padding: 0">
                 <div class="items">
                   <div class="faint" style="padding: 6px 8px">
                     显示前 {{ Math.min(group.items.length, 100) }} 项，共
@@ -378,14 +496,43 @@ function discardPlan() {
         </table>
       </div>
 
-      <div class="footer">
-        <div class="muted" style="margin-bottom: 8px">
+      <div v-if="plan.items.length" class="footer">
+        <div class="muted" style="margin-bottom: 10px">
           已勾选 <strong>{{ thousands(selectedCount) }}</strong> 项 /
           {{ humanBytes(selectedBytes) }}
         </div>
-        <label class="check">
+
+        <div class="modes">
+          <label class="mode" :class="{ on: !permanent }">
+            <input v-model="permanent" type="radio" :value="false" />
+            <span>
+              <strong>移入隔离区</strong>
+              <em>还能还原，但空间要等隔离区清空才真的回来</em>
+            </span>
+          </label>
+          <label class="mode danger" :class="{ on: permanent }">
+            <input v-model="permanent" type="radio" :value="true" />
+            <span>
+              <strong>直接删除</strong>
+              <em>立即释放空间，删了不能恢复</em>
+            </span>
+          </label>
+        </div>
+
+        <div v-if="permanent" class="banner danger" style="margin: 10px 0 0">
+          直接删除不进隔离区，<strong>没有任何还原手段</strong>。仅用于对应 agent
+          已经卸载、目录只剩残留的情况；还在用的 agent 请选「移入隔离区」。
+          拿不准就看「最后写入」：一年没动过的目录，基本就是卸载后的残留。
+        </div>
+
+        <label class="check" style="margin-top: 10px">
           <input v-model="confirmed" type="checkbox" />
-          确认把勾选的 {{ thousands(selectedCount) }} 项移入隔离区
+          <template v-if="permanent">
+            我确认这些 agent 已卸载，勾选的 {{ thousands(selectedCount) }} 项会被永久删除
+          </template>
+          <template v-else>
+            确认把勾选的 {{ thousands(selectedCount) }} 项移入隔离区
+          </template>
         </label>
         <div class="row" style="margin-top: 10px">
           <button
@@ -394,7 +541,7 @@ function discardPlan() {
             @click="applyPlan"
           >
             <span v-if="applying" class="spinner" />
-            {{ applying ? " 执行中…" : "执行清理" }}
+            {{ applying ? " 执行中…" : permanent ? "永久删除" : "执行清理" }}
           </button>
           <button class="btn" :disabled="applying" @click="discardPlan">取消</button>
         </div>
@@ -402,21 +549,37 @@ function discardPlan() {
     </div>
 
     <div v-if="result" class="card">
-      <h3 class="card-title">已移入隔离区</h3>
+      <h3 class="card-title">
+        {{ result.permanent ? "已永久删除（不可还原）" : "已移入隔离区" }}
+      </h3>
       <div class="result">
         批次号 {{ result.runId }}
-        移动 {{ thousands(result.moved) }} 项 / {{ humanBytes(result.bytes) }}
-        位置 {{ result.runDir }}
+        {{ result.permanent ? "删除" : "移动" }}
+        {{ thousands(result.moved) }} 项 / {{ humanBytes(result.bytes) }}
+        <template v-if="result.permanent && result.prunedDirs">
+          顺带回收空目录 {{ thousands(result.prunedDirs) }} 个
+        </template>
+        {{ result.permanent ? "审计记录" : "位置" }} {{ result.runDir }}
         <template v-if="result.failures.length">
-          {{ result.failures.length }} 项失败
+          {{ result.failures.length }} 项跳过（未删除）
         </template>
       </div>
       <div class="row" style="margin-top: 12px">
-        <button class="btn primary" @click="emit('navigate', 'vault')">
+        <button
+          v-if="!result.permanent"
+          class="btn primary"
+          @click="emit('navigate', 'vault')"
+        >
           去隔离区看看
         </button>
         <button class="btn" @click="result = null">继续清理</button>
-        <span class="faint">还原不会覆盖已有文件</span>
+        <span class="faint">
+          {{
+            result.permanent
+              ? "文件已不在磁盘上，审计记录只留路径与体积"
+              : "还原不会覆盖已有文件"
+          }}
+        </span>
       </div>
     </div>
   </div>
@@ -456,5 +619,84 @@ function discardPlan() {
   margin-top: 16px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
+}
+
+/* 空态不再是"一句没有"，而是一张能解释清楚的分布表 */
+.empty-block {
+  padding: 10px 0 4px;
+}
+
+.empty-title {
+  margin: 0 0 10px;
+  text-align: center;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.empty-block code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: #f4f4ef;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+/* 两种处置方式并排：一眼看出区别是"能不能还原"，而不是"按钮颜色不同" */
+.modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.mode input {
+  margin: 2px 0 0;
+}
+
+.mode strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mode em {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.mode.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mode.on strong {
+  color: var(--accent);
+}
+
+.mode.danger.on {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.mode.danger.on strong {
+  color: var(--danger);
+}
+
+/* 一年没写入过的目录：提示"这大概是残留"，但不替用户下结论 */
+.stale {
+  color: var(--warn);
+  font-weight: 600;
 }
 </style>

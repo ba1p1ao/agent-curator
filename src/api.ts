@@ -34,6 +34,8 @@ export interface PlanItem {
   index: number;
   path: string;
   bytes: number;
+  /// 最后修改时间（Unix 秒）。用来判断这批数据是不是已经很久没动过
+  mtime: number | null;
   agent: string;
   class: string;
   risk: string;
@@ -56,9 +58,18 @@ export interface Plan {
   skipped: SkippedItem[];
 }
 
+export interface ClassBucket {
+  class: string;
+  label: string;
+  files: number;
+  bytes: number;
+}
+
 export interface PlanResponse {
   planId: string;
   plan: Plan;
+  /** 本次范围内各分类的分布；计划为空时用它解释为什么没有可清理项 */
+  scope: ClassBucket[];
 }
 
 export interface ApplyResult {
@@ -67,6 +78,10 @@ export interface ApplyResult {
   bytes: number;
   failures: [string, string][];
   runDir: string;
+  /// true = 直接删除（不可还原），runDir 是审计目录
+  permanent: boolean;
+  /// 直接删除时顺带回收的空目录数
+  prunedDirs: number;
 }
 
 export interface RunInfo {
@@ -132,8 +147,8 @@ export const api = {
     invoke<{ count: number; agents: [string, string][]; roots: number }>("rules_info"),
   scan: () => invoke<ScanResult>("scan_all"),
   plan: (opts: CleanOptions) => invoke<PlanResponse>("plan_clean", { opts }),
-  apply: (planId: string, indices: number[]) =>
-    invoke<ApplyResult>("apply_clean", { planId, indices }),
+  apply: (planId: string, indices: number[], permanent = false) =>
+    invoke<ApplyResult>("apply_clean", { planId, indices, permanent }),
   listAgents: () => invoke<AgentListItem[]>("list_agents"),
   listRuns: () => invoke<RunInfo[]>("list_runs"),
   restore: (runId: string) => invoke<RestoreResult>("restore_run", { runId }),

@@ -11,6 +11,7 @@ pub mod model;
 pub mod plan;
 pub mod procs;
 pub mod quarantine;
+pub mod purge;
 pub mod report;
 pub mod rules;
 pub mod scanner;

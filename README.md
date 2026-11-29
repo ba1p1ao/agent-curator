@@ -10,7 +10,8 @@
 > **当前阶段：M4**
 > 命令行（`curator scan / clean / restore / backup`）与**桌面端**（Tauri 2 + Vue3）双形态，
 > 共用同一套规则库、计划器与隔离区。
-> 清理永远先进隔离区，可随时还原；备份逐条校验 sha256。
+> 清理默认先进隔离区、可随时还原；对已卸载 agent 的残留可以直接删。
+> 备份逐条校验 sha256。
 
 ## 为什么不是普通的磁盘清理工具
 
@@ -37,6 +38,9 @@ curator clean --apply   # 确认后执行，进隔离区
 ```
 
 反悔永远来得及：`curator restore --last`。
+
+唯一的例外是 agent 已经卸载、只剩残留时：`curator clean --apply --purge`
+直接物理删除，不进隔离区，删了就没了（见下文「直接删除」）。
 
 其余命令按需取用：
 
@@ -111,6 +115,36 @@ $ curator clean
 `sessions/`、`logs/`、`*.sqlite`（还带 `-wal`/`-shm`），此时删除轻则会话损坏，
 重则索引库报废。确实要清就退出 agent，或显式加 `--include-running`。
 
+### 直接删除：只给已卸载的 agent 用
+
+隔离区对"可能还要回滚"很好，对"这个 agent 我再也不用"就是纯开销：
+文件只是搬了个家，磁盘一点没多。所以 `clean` 另有一条不留后路的路：
+
+```
+$ curator clean --apply --purge
+[危险] --purge：以上条目会被直接物理删除，不进隔离区，无法还原。
+确认永久删除 7,584 项 / 269.7 MB？输入 delete 继续: delete
+已永久删除：7,584 项 / 269.7 MB
+回收空目录 312 个
+审计记录 ~/.curator-bin/deletes/20261129-104210-3f7a
+```
+
+以防它被当成"更快的删"，这条路上有四道闸：
+
+1. 确认词是 `delete` 而不是 `yes` —— 在肌肉记忆层面就和"移入隔离区"分开。
+2. 只删普通文件。目录、符号链接一律拒绝（跟随链接会删到别处去）。
+3. 正在运行的 agent 的条目全部跳过：还在写盘，说明根本没卸载。
+4. 动手前先把"打算删什么"写进 `manifest.json`，删一条记一条到 `journal.jsonl`。
+   记录里只有路径与体积 —— 它证明删过什么，但不承担还原。
+
+审计记录放在 `~/.curator-bin/deletes/`，和 `runs/` 平级，不参与还原与占用统计。
+删完会一路回收空目录，停在扫描根（根保留），不会留下几千个空壳。
+
+桌面端对应「清理」页底部的 **移入隔离区 / 直接删除** 二选一。
+判断"这个 agent 是不是真的不用了"，界面上给的是**最后写入**时间而不是命令探测：
+桌面端产品本来就没有 CLI，而程序一旦卸载，目录就停在卸载那天——
+一年没动过的分组会标成橙色，那才是残留的可靠信号。
+
 ## 资产备份
 
 清理和备份是**两条方向相反的产品线**：清理挑"大而无价值"的，备份挑"小而不可再生"的，
@@ -157,6 +191,7 @@ agentcurator-...zip.sha256       整包校验和，`sha256sum -c` 可直接用
 | 体检总览 | `scanner::scan` + `aggregates` |
 | 生成计划 | `plan::build`（含进程检测、review 过滤） |
 | 执行清理 | `quarantine::apply` |
+| 直接删除 | `purge::delete`（只剩审计记录，不可还原） |
 | 隔离区 / 还原 | `quarantine::list_runs` / `restore` |
 | 创建备份 | `backup::create` |
 | 校验备份 | `backup::verify` |
@@ -177,6 +212,7 @@ crates/
     plan.rs              候选集 -> 清理计划（纯函数，可单测）
     procs.rs             进程检测（sysinfo）
     quarantine.rs        隔离区：移动、manifest、还原、清理
+    purge.rs             直接删除：只给已卸载 agent 的残留，留审计不留副本
     backup.rs            资产备份：zip + manifest.sha256 + 校验 + 还原
     report.rs            终端 / Markdown / JSON 报表
   curator-cli/           命令 `curator`：scan / clean / restore / bin / rules

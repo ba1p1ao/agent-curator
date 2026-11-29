@@ -54,6 +54,27 @@ impl DataClass {
             DataClass::Unknown => 0,
         }
     }
+
+    /// 全部分类，按保守度从高到低 —— 也是报表里习惯的呈现顺序。
+    pub const ALL: [DataClass; 5] = [
+        DataClass::Asset,
+        DataClass::Workspace,
+        DataClass::Product,
+        DataClass::Ephemeral,
+        DataClass::Unknown,
+    ];
+
+    /// 数组下标。用它把「agent × 分类」做成定长数组，热路径上省一次哈希。
+    /// 与 `ALL` 的顺序严格对应，不要各自改。
+    pub fn index(self) -> usize {
+        match self {
+            DataClass::Asset => 0,
+            DataClass::Workspace => 1,
+            DataClass::Product => 2,
+            DataClass::Ephemeral => 3,
+            DataClass::Unknown => 4,
+        }
+    }
 }
 
 /// 误删代价等级。`Ord` 由低到高，用于「取最保守」的比较。

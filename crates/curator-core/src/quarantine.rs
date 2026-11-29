@@ -421,22 +421,9 @@ fn move_file(src: &Path, dst: &Path, mtime: Option<i64>) -> Result<MoveMode> {
     Ok(MoveMode::Copied)
 }
 
-/// Windows 长路径支持：超过 240 字符时加 `\\?\` 前缀。
-#[cfg(windows)]
+/// Windows 长路径前缀统一走 `util::long_path`，这里保留短名字只是为了少改调用点。
 fn ext(path: &Path) -> PathBuf {
-    let s = path.as_os_str().to_string_lossy().to_string();
-    if s.starts_with(r"\\?\") || s.len() < 240 || !path.is_absolute() {
-        return path.to_path_buf();
-    }
-    if let Some(rest) = s.strip_prefix(r"\\") {
-        return PathBuf::from(format!(r"\\?\UNC\{}", rest));
-    }
-    PathBuf::from(format!(r"\\?\{}", s))
-}
-
-#[cfg(not(windows))]
-fn ext(path: &Path) -> PathBuf {
-    path.to_path_buf()
+    crate::util::long_path(path)
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {

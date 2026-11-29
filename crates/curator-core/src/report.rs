@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use comfy_table::{presets::UTF8_FULL, ContentArrangement, Table};
 use serde_json::json;
 
-use crate::aggregate::Aggregates;
+use crate::aggregate::{Aggregates, Bucket};
 use crate::model::DataClass;
 use crate::plan::Plan;
+use crate::purge::PurgeReport;
 use crate::quarantine::{ApplyReport, RestoreReport};
 use crate::scanner::RootStat;
 use crate::util::{human_bytes, pct, thousands, truncate};
@@ -489,7 +490,88 @@ pub fn render_plan(plan: &Plan) -> String {
     out.push_str("下一步\n");
     out.push_str("  curator clean --apply        把以上条目移入隔离区（可还原）\n");
     out.push_str("  curator clean --apply --yes  跳过交互确认\n");
+    out.push_str("  curator clean --apply --purge 直接物理删除（agent 已卸载时用，不可还原）\n");
     out.push_str("  需连带处理\"需人工确认\"项时追加 --include-review\n");
+    out
+}
+
+/// 永久删除结果。和 `render_apply` 刻意长得不一样：
+/// 一个是"随时能撤回"，一个是"没有了"，措辞不能混。
+pub fn render_purge(report: &PurgeReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "已永久删除：{} 项 / {}\n",
+        thousands(report.deleted as u64),
+        human_bytes(report.bytes)
+    ));
+    out.push_str(&format!("回收空目录 {} 个\n", report.pruned_dirs));
+    out.push_str(&format!("审计记录 {}\n", report.run_dir.display()));
+
+    if !report.failures.is_empty() {
+        out.push_str(&format!(
+            "\n{} 项跳过（未删除）：\n",
+            report.failures.len()
+        ));
+        for (path, err) in report.failures.iter().take(10) {
+            out.push_str(&format!(
+                "  - {} : {}\n",
+                truncate(&path.to_string_lossy().replace('\\', "/"), 56),
+                truncate(err, 40)
+            ));
+        }
+        if report.failures.len() > 10 {
+            out.push_str(&format!(
+                "  ... 其余 {} 项省略\n",
+                report.failures.len() - 10
+            ));
+        }
+    }
+    out
+}
+
+/// 计划为空时的解释：这些文件到底是什么。
+///
+/// 只说"没有可清理的条目"会被当成 bug —— 用户明明看到扫描到了几十个文件。
+/// 所以这里把分类分布摆出来，让"清不了"变成一句能读懂的话。
+pub fn render_scope(breakdown: &[(DataClass, Bucket)]) -> String {
+    if breakdown.is_empty() {
+        return String::new();
+    }
+    let files: u64 = breakdown.iter().map(|(_, b)| b.files).sum();
+    let bytes: u64 = breakdown.iter().map(|(_, b)| b.bytes).sum();
+
+    let mut t = new_table(vec!["这些文件是什么", "文件数", "体积", "结论"]);
+    for (class, bucket) in breakdown {
+        let verdict = match class {
+            // 命中但没进计划：可能被体积阈值、review 开关或进程保护挡下
+            DataClass::Ephemeral => "可清理，本次没进计划",
+            DataClass::Product => "需确认，本次没进计划",
+            DataClass::Workspace => "需确认，本次没进计划",
+            DataClass::Asset => "受保护，删了不可恢复",
+            DataClass::Unknown => "无规则命中，默认保留",
+        };
+        t.add_row(vec![
+            class.label().to_string(),
+            thousands(bucket.files),
+            human_bytes(bucket.bytes),
+            verdict.to_string(),
+        ]);
+    }
+
+    let mut out = format!(
+        "\n本次范围内共 {} 个文件 / {}：\n{}\n",
+        thousands(files),
+        human_bytes(bytes),
+        t
+    );
+    if breakdown
+        .iter()
+        .any(|(class, _)| *class == DataClass::Unknown)
+    {
+        out.push_str(
+            "带「未识别」说明有目录还没写规则，用 `curator scan --dump-unmatched <FILE>` 导出清单后补 rules/*.yaml。\n",
+        );
+    }
     out
 }
 

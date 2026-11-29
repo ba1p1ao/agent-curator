@@ -27,6 +27,27 @@ pub fn normalize_path(p: &Path) -> String {
     out
 }
 
+/// Windows 长路径支持：绝对路径超过 240 字符时加 `\\?\` 前缀。
+///
+/// 不加前缀时 Win32 的 MAX_PATH 限制会让 `remove_file` / `rename` / `metadata`
+/// 直接报"系统找不到指定的路径"，而 agent 的缓存目录层级经常超 260 字符。
+#[cfg(windows)]
+pub fn long_path(path: &Path) -> PathBuf {
+    let s = path.as_os_str().to_string_lossy().to_string();
+    if s.starts_with(r"\\?\") || s.len() < 240 || !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{}", rest));
+    }
+    PathBuf::from(format!(r"\\?\{}", s))
+}
+
+#[cfg(not(windows))]
+pub fn long_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// 用户主目录。优先 `dirs`，回退 `USERPROFILE`。
 pub fn home_dir() -> PathBuf {
     dirs::home_dir()

@@ -47,6 +47,10 @@ pub struct Aggregates {
     pub total_bytes: u64,
     pub by_agent: BTreeMap<String, Bucket>,
     pub by_class: BTreeMap<DataClass, Bucket>,
+    /// agent × 分类 的交叉统计（定长数组，下标见 `DataClass::index`）。
+    /// 报表用不到，但"这个 agent 为什么一项都清不了"必须回答到分类层面，
+    /// 否则用户只会看到一句"没有可清理的条目"。
+    pub by_agent_class: HashMap<String, [Bucket; 5]>,
     pub by_rule: HashMap<String, RuleAgg>,
     /// 低风险可重建：可直接释放
     pub safe_bytes: u64,
@@ -87,6 +91,15 @@ impl Aggregates {
             self.by_agent.insert(agent.to_string(), bucket);
         }
         self.by_class.entry(hit.class).or_default().add(size);
+
+        let idx = hit.class.index();
+        if let Some(slots) = self.by_agent_class.get_mut(agent) {
+            slots[idx].add(size);
+        } else {
+            let mut slots = [Bucket::default(); 5];
+            slots[idx].add(size);
+            self.by_agent_class.insert(agent.to_string(), slots);
+        }
 
         let key = hit.rule_id.unwrap_or("unmatched");
         let risk = hit.risk.unwrap_or(Risk::High);
@@ -186,6 +199,31 @@ impl Aggregates {
         list.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.rule_id.cmp(&b.rule_id)));
         list
     }
+
+    /// 指定 agent 集合的分类分布，体积大的在前；`agents` 为空表示全部 agent。
+    ///
+    /// 只返回有文件的分类。它是"计划为空"这类结论的解释来源：
+    /// 用户看到 45 个文件却没有一条可清理时，需要知道这 45 个分别是什么。
+    pub fn class_breakdown(&self, agents: &[String]) -> Vec<(DataClass, Bucket)> {
+        let mut slots = [Bucket::default(); 5];
+        for (agent, per_class) in &self.by_agent_class {
+            if !agents.is_empty() && !agents.iter().any(|want| want == agent) {
+                continue;
+            }
+            for (i, bucket) in per_class.iter().enumerate() {
+                slots[i].files += bucket.files;
+                slots[i].bytes += bucket.bytes;
+            }
+        }
+
+        let mut list: Vec<(DataClass, Bucket)> = DataClass::ALL
+            .iter()
+            .map(|class| (*class, slots[class.index()]))
+            .filter(|(_, bucket)| bucket.files > 0)
+            .collect();
+        list.sort_by_key(|(_, bucket)| std::cmp::Reverse(bucket.bytes));
+        list
+    }
 }
 
 #[cfg(test)]
@@ -230,5 +268,22 @@ mod tests {
         assert_eq!(agg.protected_bytes, 30);
         assert_eq!(agg.safe_bytes, 0);
         assert_eq!(agg.confirm_bytes, 0);
+    }
+
+    #[test]
+    fn class_breakdown_explains_empty_plans() {
+        let mut agg = Aggregates::default();
+        agg.add(&node(DataClass::Asset, Some(Risk::Critical), 1000));
+        agg.add(&node(DataClass::Unknown, None, 500));
+        agg.add(&node(DataClass::Ephemeral, Some(Risk::Low), 10));
+
+        let all = agg.class_breakdown(&[]);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].0, DataClass::Asset, "按体积倒序，最大的先说");
+        assert_eq!(all[0].1.bytes, 1000);
+
+        // 只统计指定 agent：换一个名字就该是空的
+        assert!(agg.class_breakdown(&["other".to_string()]).is_empty());
+        assert_eq!(agg.class_breakdown(&["demo".to_string()]).len(), 3);
     }
 }
