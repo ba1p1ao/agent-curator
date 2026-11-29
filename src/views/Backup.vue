@@ -38,7 +38,8 @@ async function loadAgents() {
     const list = await api.listAgents();
     agents.value = list.filter((a) => a.installed && a.hasRules);
     uncovered.value = list.filter((a) => a.installed && !a.hasRules).map((a) => a.name);
-    selectedAgents.value = agents.value.map((a) => a.id);
+    // 默认空选：备份范围由用户显式指定，不替他决定"全部"
+    selectedAgents.value = [];
   } catch (e) {
     err.value = errorText(e);
   }
@@ -146,6 +147,9 @@ onMounted(() => {
           <span v-if="running" class="spinner" />
           {{ running ? " 打包中…" : "开始备份" }}
         </button>
+        <span v-if="nothingSelected" class="faint">
+          请在「备份范围」里至少选择一个 agent，或点「全选」
+        </span>
       </div>
       <div class="chips">
         <span class="chips-label">备份范围</span>
