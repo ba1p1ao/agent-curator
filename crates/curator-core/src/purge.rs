@@ -378,9 +378,10 @@ mod tests {
         assert!(root.exists(), "扫描根必须保留");
         assert!(!root.join("cache").exists(), "空目录应被回收");
 
-        let manifest: PurgeManifest =
-            serde_json::from_str(&fs::read_to_string(report.run_dir.join("manifest.json")).unwrap())
-                .unwrap();
+        let manifest: PurgeManifest = serde_json::from_str(
+            &fs::read_to_string(report.run_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(manifest.status, "purged");
         assert_eq!(manifest.items.len(), 2);
         assert!(report.run_dir.join("journal.jsonl").exists());

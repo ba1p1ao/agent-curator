@@ -508,10 +508,7 @@ pub fn render_purge(report: &PurgeReport) -> String {
     out.push_str(&format!("审计记录 {}\n", report.run_dir.display()));
 
     if !report.failures.is_empty() {
-        out.push_str(&format!(
-            "\n{} 项跳过（未删除）：\n",
-            report.failures.len()
-        ));
+        out.push_str(&format!("\n{} 项跳过（未删除）：\n", report.failures.len()));
         for (path, err) in report.failures.iter().take(10) {
             out.push_str(&format!(
                 "  - {} : {}\n",

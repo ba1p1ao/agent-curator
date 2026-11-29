@@ -561,7 +561,11 @@ fn run_clean(args: CleanArgs) -> Result<()> {
     }
 
     let bin_dir = resolve_bin_dir(args.bin.clone());
-    let roots: Vec<PathBuf> = outcome.roots.iter().map(|r| PathBuf::from(&r.path)).collect();
+    let roots: Vec<PathBuf> = outcome
+        .roots
+        .iter()
+        .map(|r| PathBuf::from(&r.path))
+        .collect();
 
     // 直接删除：不进隔离区，删完没有回头路，所以确认词也从 yes 换成 delete
     if args.purge {
