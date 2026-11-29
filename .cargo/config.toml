@@ -1,0 +1,5 @@
+[build]
+# 本机实测：增量编译会让 rustc 偶发卡死（跑到 240s 无响应），
+# 还会在 target/debug/incremental 留下约 1GB 缓存。
+# 关掉后构建稳定，且不再产生这部分垃圾。release 默认就是关闭的。
+incremental = false
