@@ -1,7 +1,9 @@
 # Qoder（阿里 AI IDE）数据目录规则
 #
-# 本机 56 MB，plugins 39MB 占大头；另有 .qoder-cli / .qoder-cn 两个附属目录，
-# 体积都在百 KB 级，一并纳入以免算作"未识别"。
+# 本机 10.7 MB 几乎全是程序本体：.bin 里的 umid 运行时 7.8MB、bin 3.1MB。
+# logs / tmp / plugins / projects / file-history 这些"能清的"目录当前都是空的，
+# 所以这里不存在可释放空间 —— 规则要把它说清楚，而不是留一堆"未识别"。
+# 另有 .qoder-cli / .qoder-cn 两个附属目录，体积百 KB 级，一并纳入。
 
 schema_version: 1
 agent: qoder
@@ -65,6 +67,77 @@ rules:
     risk: high
     action: review
     note: 编辑历史，删了无法回滚
+
+  - id: qoder.product.models
+    path: "~/.qoder/.models/**"
+    class: product
+    risk: medium
+    action: review
+    note: 模型元数据，可从服务端重新拉取
+
+  - id: qoder.product.tasks
+    path: "~/.qoder/tasks/**"
+    class: product
+    risk: medium
+    action: review
+    note: 任务执行记录
+
+  # ---------- 可重建 ----------
+  - id: qoder.ephemeral.cache
+    path: "~/.qoder/.cache/**"
+    class: ephemeral
+    risk: low
+    action: clean
+
+  - id: qoder.ephemeral.shell-snapshots
+    path: "~/.qoder/shell-snapshots/**"
+    class: ephemeral
+    risk: low
+    action: clean
+    note: 终端环境快照，下次开终端自动重建
+
+  - id: qoder.ephemeral.status
+    path: "~/.qoder/.qoder-app-status.json"
+    class: ephemeral
+    risk: low
+    action: clean
+    note: 界面状态缓存
+
+  - id: qoder.ephemeral.last-cleanup
+    path: "~/.qoder/.last-cleanup"
+    class: ephemeral
+    risk: low
+    action: clean
+    note: 上次清理的时间戳
+
+  # ---------- 资产 ----------
+  # .bin 是 umid 运行时（sgsdk.dll 7.1MB + runtime-info.exe），本机占了 Qoder 目录的 3/4，
+  # 但它是程序自己能跑起来的前提，不是缓存。
+  - id: qoder.asset.runtime
+    path: "~/.qoder/.bin/**"
+    class: asset
+    risk: critical
+    action: protect
+    note: umid 运行时，删了 Qoder 起不来
+
+  - id: qoder.asset.auth
+    path: "~/.qoder/.auth/**"
+    class: asset
+    risk: critical
+    action: protect
+    note: 登录凭证
+
+  - id: qoder.asset.settings
+    path: "~/.qoder/settings.json"
+    class: asset
+    risk: critical
+    action: protect
+
+  - id: qoder.asset.installation
+    path: "~/.qoder/installation_id"
+    class: asset
+    risk: critical
+    action: protect
 
   # ---------- 资产 ----------
   - id: qoder.asset.bin
